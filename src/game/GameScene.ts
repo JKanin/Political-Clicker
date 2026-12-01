@@ -5,6 +5,7 @@ import { Sfx } from './audio';
 import { BRANCH, COLORS, FONT, FONT_HEAD, TEXT, TIER_COLORS, TIER_TEXT, tierOf } from './theme';
 import { FLOOR_NAMES, UPGRADE_ICONS } from './icons';
 import { JailGame } from './jailGame';
+import { beginAttempt, currentPhase, endAttempt, firstClick, reachPhase, track } from './analytics';
 import { NewspaperEvent } from './NewspaperEvent';
 import {
   ActiveMod,
@@ -166,6 +167,8 @@ export class GameScene extends Phaser.Scene {
   private elapsed = 0;
   private gameOver = false;
   private paused = false;
+  private peakPower = 0;
+  private defeatAt = 0;
 
   private clicks = 0;
   private lastClickAt = 0;
@@ -294,6 +297,9 @@ export class GameScene extends Phaser.Scene {
     this.disperseDenyUntil = 0;
     this.loadProgress();
     this.displayPower = this.power;
+    this.peakPower = this.power;
+    this.defeatAt = 0;
+    beginAttempt(this.power > 0 || this.totalOwned > 0);
     this.rallyLevel = 0;
     this.sfx = new Sfx();
 
@@ -431,6 +437,7 @@ export class GameScene extends Phaser.Scene {
 
     const net = this.perSecond - this.drain;
     this.power += (net * delta) / 1000;
+    if (this.power > this.peakPower) this.peakPower = this.power;
 
     if (this.rallyActive && this.power <= 0) {
       this.power = 0;
@@ -529,6 +536,7 @@ export class GameScene extends Phaser.Scene {
     }
     this.power -= cost;
     this.owned[def.id] = this.count(def.id) + 1;
+    track('upgrade_selected', { upgrade_id: def.id, kind: def.kind, phase: currentPhase() });
     for (const column of this.columns) this.layoutColumn(column);
     this.onFloorPurchased(def);
     this.sfx.buy();
@@ -677,6 +685,7 @@ export class GameScene extends Phaser.Scene {
   private startSanctions(): void {
     this.sanctions = true;
     this.sanctionsWave += 1;
+    reachPhase(2, Math.round(this.elapsed / 1000));
     this.sanctionsProgress = 0;
     this.hintStage = -1;
     this.cameras.main.shake(300, 0.005);
@@ -736,6 +745,7 @@ export class GameScene extends Phaser.Scene {
 
   private startPlot(): void {
     this.plot = true;
+    reachPhase(3, Math.round(this.elapsed / 1000));
     this.plotNextAt = this.elapsed + GAME_CONFIG.plotFirstDelay;
     this.cameras.main.shake(400, 0.007);
     this.sfx.plot();
@@ -1360,12 +1370,21 @@ export class GameScene extends Phaser.Scene {
         return;
       }
       this.clearSave();
+      endAttempt();
       this.scene.restart();
     });
   }
 
   private endGame(reason: 'rally' | 'plot'): void {
     this.gameOver = true;
+    this.defeatAt = this.time.now;
+    track('game_over', {
+      score: Math.floor(Math.max(this.peakPower, this.power)),
+      phase: currentPhase(),
+      duration: Math.round(this.elapsed / 1000),
+      outcome: reason,
+      upgrades_total: this.totalOwned,
+    });
     this.effectsWindow.setVisible(false);
     this.rallyCard.setVisible(false);
     this.buffCard.setVisible(false);
@@ -1423,7 +1442,14 @@ export class GameScene extends Phaser.Scene {
 
     button.on('pointerover', () => button.setFillStyle(COLORS.primaryHover));
     button.on('pointerout', () => button.setFillStyle(COLORS.primary));
-    button.on('pointerdown', () => this.scene.restart());
+    button.on('pointerdown', () => {
+      track('game_restart', {
+        prev_outcome: reason,
+        seconds_after_defeat: Math.round((this.time.now - this.defeatAt) / 1000),
+      });
+      endAttempt();
+      this.scene.restart();
+    });
   }
 
   private ensureTextures(width: number, height: number): void {
@@ -1864,6 +1890,7 @@ export class GameScene extends Phaser.Scene {
     this.lastClickSource = source;
     this.lastClickAt = now;
     this.clicks += 1;
+    firstClick(Math.round(this.elapsed / 1000));
 
     const gain = this.perClick;
     this.power += gain;
